@@ -146,3 +146,59 @@ def test_stress_same_key_threadsafe(tmp_path):
     z = File(tmp_path)
     utils_test.check_same_key_threadsafe(z)
     utils_test.check_mapping(z)
+
+
+def test_fsspec_url_mapping():
+    fsspec = pytest.importorskip("fsspec")
+    fs = fsspec.filesystem("memory")
+    path = "/zict-test-url-mapping"
+    if fs.exists(path):
+        fs.rm(path, recursive=True)
+    try:
+        z = File(f"memory://{path}")
+        utils_test.check_mapping(z)
+    finally:
+        if fs.exists(path):
+            fs.rm(path, recursive=True)
+
+
+def test_fsspec_explicit_fs_and_reload():
+    fsspec = pytest.importorskip("fsspec")
+    fs = fsspec.filesystem("memory")
+    path = "/zict-test-explicit-fs"
+    if fs.exists(path):
+        fs.rm(path, recursive=True)
+    try:
+        z = File(path, fs=fs)
+        assert not z
+        z["x"] = b"123"
+        z["y"] = [b"45", b"678"]
+        out = z["x"]
+        assert isinstance(out, bytearray)
+        assert out == b"123"
+        assert z["y"] == b"45678"
+
+        # Reload existing directory on same fsspec filesystem
+        z2 = File(path, fs=fs)
+        assert set(z2) == {"x", "y"}
+        assert z2["x"] == b"123"
+        assert z2["y"] == b"45678"
+
+        del z2["x"]
+        assert "x" not in z2
+        with pytest.raises(KeyError):
+            _ = z2["x"]
+    finally:
+        if fs.exists(path):
+            fs.rm(path, recursive=True)
+
+
+def test_fsspec_validation_errors():
+    fsspec = pytest.importorskip("fsspec")
+    fs = fsspec.filesystem("memory")
+    with pytest.raises(ValueError, match="memmap=True is not supported"):
+        File("memory:///zict-memmap-err", memmap=True)
+    with pytest.raises(
+        ValueError, match="Cannot specify both 'fs' and 'storage_options'"
+    ):
+        File("/zict-both-err", fs=fs, storage_options={"anon": True})
