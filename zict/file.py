@@ -4,9 +4,13 @@ import mmap
 import os
 import pathlib
 from collections.abc import Iterator
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, unquote
 
 from zict.common import ZictBase, locked
+
+if TYPE_CHECKING:
+    from fsspec import AbstractFileSystem
 
 
 class File(ZictBase[str, bytes]):
@@ -21,9 +25,17 @@ class File(ZictBase[str, bytes]):
     ----------
     directory: str
         Directory to write to. If it already exists, existing files will be imported as
-        mapping elements. If it doesn't exists, it will be created.
+        mapping elements. If it doesn't exists, it will be created. May also be an
+        ``fsspec`` URL (e.g. ``"memory://my-store"`` or ``"s3://bucket/prefix"``).
     memmap: bool (optional)
-        If True, use `mmap` for reading. Defaults to False.
+        If True, use `mmap` for reading. Defaults to False. Not supported with
+        ``fsspec`` filesystems.
+    fs: fsspec.AbstractFileSystem (optional)
+        Optional ``fsspec`` filesystem instance to read and write files with instead
+        of the local filesystem.
+    storage_options: dict (optional)
+        Keyword arguments forwarded to ``fsspec.core.url_to_fs`` when resolving
+        ``directory``. Cannot be combined with ``fs``.
 
     Notes
     -----
@@ -55,22 +67,65 @@ class File(ZictBase[str, bytes]):
 
     directory: str
     memmap: bool
+    fs: AbstractFileSystem | None
     filenames: dict[str, str]
     _inc: int
 
-    def __init__(self, directory: str | pathlib.Path, memmap: bool = False):
+    def __init__(
+        self,
+        directory: str | pathlib.Path,
+        memmap: bool = False,
+        fs: AbstractFileSystem | None = None,
+        storage_options: dict[str, Any] | None = None,
+    ):
         super().__init__()
-        self.directory = str(directory)
         self.memmap = memmap
         self.filenames = {}
         self._inc = 0
 
-        if not os.path.exists(self.directory):
-            os.makedirs(self.directory, exist_ok=True)
+        dir_str = str(directory)
+        if fs is not None and storage_options is not None:
+            raise ValueError("Cannot specify both 'fs' and 'storage_options'")
+
+        if fs is not None or storage_options is not None or "://" in dir_str:
+            if memmap:
+                raise ValueError("memmap=True is not supported with fsspec filesystems")
+            if fs is None:
+                from fsspec.core import url_to_fs
+
+                self.fs, self.directory = url_to_fs(dir_str, **(storage_options or {}))
+            else:
+                self.fs = fs
+                self.directory = fs._strip_protocol(dir_str)
         else:
-            for fn in os.listdir(self.directory):
-                self.filenames[self._unsafe_key(fn)] = fn
-                self._inc += 1
+            self.fs = None
+            self.directory = dir_str
+
+        if self.fs is None:
+            if not os.path.exists(self.directory):
+                os.makedirs(self.directory, exist_ok=True)
+            else:
+                for fn in os.listdir(self.directory):
+                    self.filenames[self._unsafe_key(fn)] = fn
+                    self._inc += 1
+        else:
+            if not self.fs.exists(self.directory):
+                self.fs.makedirs(self.directory, exist_ok=True)
+            else:
+                dir_norm = self.directory.rstrip(self.fs.sep)
+                for entry in self.fs.ls(self.directory, detail=False):
+                    if entry.rstrip(self.fs.sep) == dir_norm:
+                        continue
+                    fn = entry.rsplit(self.fs.sep, 1)[-1]
+                    if fn:
+                        self.filenames[self._unsafe_key(fn)] = fn
+                        self._inc += 1
+
+    def _join(self, fn: str) -> str:
+        if self.fs is None:
+            return os.path.join(self.directory, fn)
+        base = self.directory.rstrip(self.fs.sep)
+        return f"{base}{self.fs.sep}{fn}" if base else fn
 
     def _safe_key(self, key: str) -> str:
         """Escape key so that it is usable on all filesystems.
@@ -97,7 +152,7 @@ class File(ZictBase[str, bytes]):
 
     @locked
     def __getitem__(self, key: str) -> bytearray | memoryview:
-        fn = os.path.join(self.directory, self.filenames[key])
+        path = self._join(self.filenames[key])
 
         # distributed.protocol.numpy.deserialize_numpy_ndarray makes sure that, if the
         # numpy array was writeable before serialization, remains writeable afterwards.
@@ -106,11 +161,15 @@ class File(ZictBase[str, bytes]):
         # Note that this is a dask-specific feature; vanilla pickle.loads will instead
         # return an array with flags.writeable=False.
 
-        if self.memmap:
-            with open(fn, "r+b") as fh:
+        if self.fs is not None:
+            with self.fs.open(path, "rb") as fh, self.unlock():
+                data = fh.read()
+            return bytearray(data)
+        elif self.memmap:
+            with open(path, "r+b") as fh:
                 return memoryview(mmap.mmap(fh.fileno(), 0))
         else:
-            with open(fn, "rb") as fh:
+            with open(path, "rb") as fh:
                 size = os.fstat(fh.fileno()).st_size
                 buf = bytearray(size)
                 with self.unlock():
@@ -122,24 +181,38 @@ class File(ZictBase[str, bytes]):
     def __setitem__(
         self,
         key: str,
-        value: bytes
-        | bytearray
-        | memoryview
-        | list[bytes | bytearray | memoryview]
-        | tuple[bytes | bytearray | memoryview, ...],
+        value: (
+            bytes
+            | bytearray
+            | memoryview
+            | list[bytes | bytearray | memoryview]
+            | tuple[bytes | bytearray | memoryview, ...]
+        ),
     ) -> None:
         self.discard(key)
         fn = self._safe_key(key)
-        with open(os.path.join(self.directory, fn), "wb") as fh, self.unlock():
-            if isinstance(value, (tuple, list)):
-                fh.writelines(value)
-            else:
-                fh.write(value)
+        path = self._join(fn)
+        if self.fs is not None:
+            with self.fs.open(path, "wb") as fh, self.unlock():
+                if isinstance(value, (tuple, list)):
+                    for chunk in value:
+                        fh.write(chunk)
+                else:
+                    fh.write(value)
+        else:
+            with open(path, "wb") as fh, self.unlock():
+                if isinstance(value, (tuple, list)):
+                    fh.writelines(value)
+                else:
+                    fh.write(value)
 
         if key in self.filenames:
             # Race condition: two calls to __setitem__ from different threads on the
             # same key at the same time
-            os.remove(os.path.join(self.directory, fn))
+            if self.fs is not None:
+                self.fs.rm(path)
+            else:
+                os.remove(path)
         else:
             self.filenames[key] = fn
 
@@ -152,7 +225,11 @@ class File(ZictBase[str, bytes]):
     @locked
     def __delitem__(self, key: str) -> None:
         fn = self.filenames.pop(key)
-        os.remove(os.path.join(self.directory, fn))
+        path = self._join(fn)
+        if self.fs is not None:
+            self.fs.rm(path)
+        else:
+            os.remove(path)
 
     def __len__(self) -> int:
         return len(self.filenames)
